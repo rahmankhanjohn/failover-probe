@@ -64,6 +64,7 @@ Flags:
 | `failover_probe_ttl_seconds` | resolver, domain | remaining TTL served right now |
 | `failover_probe_answer_ip` | resolver, domain, ip | current answer (ip label changes on failover) |
 | `failover_probe_up` | resolver | resolver reachability |
+| `failover_probe_status` | resolver, reason | 1 if the latest probe failed (`nxdomain`, `servfail`, `timeout`, `refused`, or `other`), omitted on success |
 | `failover_probe_divergent` | domain | count of resolvers not serving `-expected` |
 | `failover_probe_recovery_budget_seconds` | domain | detection interval + worst remaining TTL |
 

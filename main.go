@@ -11,6 +11,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -23,7 +24,13 @@ import (
 	"time"
 )
 
-const dnsHeaderLen = 12
+const (
+	dnsHeaderLen  = 12
+	rcodeServFail = 2
+	rcodeNXDomain = 3
+	rcodeRefused  = 5
+	noRCode       = byte(0xff)
+)
 
 // dnsQuery builds a minimal A-record query for domain.
 func dnsQuery(domain string, id uint16) ([]byte, error) {
@@ -74,10 +81,30 @@ func skipDNSName(buf []byte, off int) (int, error) {
 	}
 }
 
+// responseCode reads the four-bit RCODE from a DNS reply.
+func responseCode(buf []byte) (byte, bool) {
+	if len(buf) < dnsHeaderLen || buf[2]&0x80 == 0 {
+		return 0, false
+	}
+	return buf[3] & 0x0f, true
+}
+
 // dnsParse extracts A-record answers (IP + TTL) from a response buffer.
 func dnsParse(buf []byte) ([]answer, error) {
 	if len(buf) < dnsHeaderLen {
 		return nil, fmt.Errorf("short response (%d bytes)", len(buf))
+	}
+	// Preserve failures from the TTL query instead of reporting missing A records.
+	switch rcode, _ := responseCode(buf); rcode {
+	case 0:
+	case rcodeServFail:
+		return nil, errors.New("SERVFAIL")
+	case rcodeNXDomain:
+		return nil, errors.New("NXDOMAIN")
+	case rcodeRefused:
+		return nil, errors.New("REFUSED")
+	default:
+		return nil, fmt.Errorf("DNS response code %d", rcode)
 	}
 	qd := int(binary.BigEndian.Uint16(buf[4:]))
 	an := int(binary.BigEndian.Uint16(buf[6:]))
@@ -120,25 +147,194 @@ type probeResult struct {
 	ttl      uint32
 	rtt      time.Duration
 	err      error
+	reason   string
+}
+
+type dnsQuestion struct {
+	name         string
+	qtype, class uint16
+}
+
+// The resolver sends a single question. Its name has no preceding name to
+// point to, and any EDNS records after QTYPE and QCLASS aren't part of it.
+func readQuestion(buf []byte) (dnsQuestion, bool) {
+	if len(buf) < dnsHeaderLen || binary.BigEndian.Uint16(buf[4:]) != 1 {
+		return dnsQuestion{}, false
+	}
+	var name strings.Builder
+	off := dnsHeaderLen
+	for off < len(buf) && buf[off] != 0 {
+		size := int(buf[off])
+		off++
+		if size > 63 || off+size > len(buf) || off+size >= dnsHeaderLen+255 {
+			return dnsQuestion{}, false
+		}
+		for _, b := range buf[off : off+size] {
+			if b == '.' || b >= 128 { // Go sends ASCII hostnames.
+				return dnsQuestion{}, false
+			}
+			name.WriteByte(b)
+		}
+		name.WriteByte('.')
+		off += size
+	}
+	off++ // root label
+	if off+4 > len(buf) {
+		return dnsQuestion{}, false
+	}
+	if name.Len() == 0 {
+		name.WriteByte('.') // The root has no non-empty labels.
+	}
+	return dnsQuestion{
+		name:  strings.ToLower(name.String()),
+		qtype: binary.BigEndian.Uint16(buf[off:]),
+		class: binary.BigEndian.Uint16(buf[off+2:]),
+	}, true
+}
+
+// LookupHost may retry each question independently. A new attempt replaces
+// only its own question, even if it never receives a valid reply.
+type probeLookup struct {
+	mu   sync.Mutex
+	last map[dnsQuestion]*dnsAttempt
+}
+
+type dnsAttempt struct {
+	server string
+	code   byte
+}
+
+type probeConn struct {
+	*net.UDPConn
+	lookup   *probeLookup
+	server   string
+	id       uint16
+	question dnsQuestion
+	attempt  *dnsAttempt
+}
+
+func (c *probeConn) Write(buf []byte) (int, error) {
+	c.recordQuery(buf)
+	return c.UDPConn.Write(buf)
+}
+
+func (c *probeConn) recordQuery(buf []byte) {
+	c.attempt = nil
+	if q, ok := readQuestion(buf); ok {
+		c.id, c.question = binary.BigEndian.Uint16(buf), q
+		c.attempt = &dnsAttempt{server: c.server, code: noRCode}
+		c.lookup.mu.Lock()
+		c.lookup.last[q] = c.attempt
+		c.lookup.mu.Unlock()
+	}
+}
+
+func (c *probeConn) Read(buf []byte) (int, error) {
+	n, err := c.UDPConn.Read(buf)
+	if err == nil {
+		c.recordReply(buf[:n])
+	}
+	return n, err
+}
+
+func (c *probeConn) recordReply(buf []byte) {
+	code, ok := responseCode(buf)
+	// A truncated UDP reply triggers another exchange.
+	if c.attempt == nil || !ok || binary.BigEndian.Uint16(buf) != c.id || buf[2]&0x02 != 0 {
+		return
+	}
+	if q, ok := readQuestion(buf); ok && q == c.question {
+		c.attempt.code = code
+	}
+}
+
+// Go reports SERVFAIL as temporary, but REFUSED and other "server
+// misbehaving" errors as permanent. DNSError omits QTYPE, so if both final
+// replies fit the returned error but disagree, don't guess by arrival order.
+func lookupCode(e *net.DNSError, last map[dnsQuestion]*dnsAttempt) byte {
+	name := strings.ToLower(strings.TrimSuffix(e.Name, ".")) + "."
+	code := noRCode
+	for q, c := range last {
+		if q.name != name || c.server != e.Server || c.code == noRCode {
+			continue
+		}
+		notFound := c.code == 0 || c.code == rcodeNXDomain
+		if notFound != e.IsNotFound || (c.code == rcodeServFail) != e.IsTemporary {
+			continue
+		}
+		if code != noRCode && code != c.code {
+			return noRCode
+		}
+		code = c.code
+	}
+	return code
+}
+
+// classifyProbeError keeps reason labels bounded even for unexpected errors.
+func classifyProbeError(err error, last map[dnsQuestion]*dnsAttempt) string {
+	if err == nil {
+		return ""
+	}
+	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
+		return "timeout"
+	}
+	msg := err.Error()
+	if e, ok := errors.AsType[*net.DNSError](err); ok {
+		msg = e.Err // Exclude the queried name and server from text matching.
+		if len(last) != 0 && (e.IsNotFound || msg == "server misbehaving") {
+			switch lookupCode(e, last) {
+			case rcodeNXDomain:
+				return "nxdomain"
+			case rcodeServFail:
+				return "servfail"
+			case rcodeRefused:
+				return "refused"
+			default:
+				return "other" // Includes NOERROR with no matching records.
+			}
+		}
+		if e.IsNotFound {
+			return "nxdomain"
+		}
+	}
+	msg = strings.ToLower(msg)
+	switch {
+	case strings.HasSuffix(msg, "nxdomain"), strings.HasSuffix(msg, "no such host"):
+		return "nxdomain"
+	case strings.HasSuffix(msg, "servfail"), strings.HasSuffix(msg, "server misbehaving"):
+		return "servfail"
+	case strings.HasSuffix(msg, "timeout"), strings.HasSuffix(msg, "timed out"):
+		return "timeout"
+	case strings.HasSuffix(msg, "refused"):
+		return "refused"
+	default:
+		return "other"
+	}
 }
 
 // probe queries one resolver (host:port or bare IP) for domain's A records.
 func probe(ctx context.Context, resolver, domain string) probeResult {
 	res := probeResult{resolver: resolver}
 	start := time.Now()
-	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+	lookup := probeLookup{last: make(map[dnsQuestion]*dnsAttempt)}
+	dial := func(ctx context.Context, _, server string) (net.Conn, error) {
 		d := net.Dialer{Timeout: 5 * time.Second}
 		addr := resolver
 		if !strings.Contains(resolver, ":") {
 			addr = net.JoinHostPort(resolver, "53")
 		}
-		return d.DialContext(ctx, "udp", addr)
+		conn, err := d.DialContext(ctx, "udp", addr)
+		if udp, ok := conn.(*net.UDPConn); ok {
+			return &probeConn{UDPConn: udp, lookup: &lookup, server: server}, nil
+		}
+		return conn, err
 	}
 	r := &net.Resolver{PreferGo: true, Dial: dial}
 	ips, err := r.LookupHost(ctx, domain)
 	res.rtt = time.Since(start)
 	if err != nil {
 		res.err = err
+		res.reason = classifyProbeError(err, lookup.last)
 		return res
 	}
 	// stdlib LookupHost hides TTLs; re-ask with our own packet to read them.
@@ -146,6 +342,7 @@ func probe(ctx context.Context, resolver, domain string) probeResult {
 	ttl, err := rawTTL(resolver, domain)
 	if err != nil {
 		res.err = fmt.Errorf("ttl lookup: %w", err)
+		res.reason = classifyProbeError(err, nil)
 		return res
 	}
 	res.ttl = ttl
@@ -229,6 +426,12 @@ func (m *metricsStore) update(results []probeResult, expected string, detectionI
 			v = 1
 		}
 		fmt.Fprintf(&b, "failover_probe_up{resolver=%q} %d %d\n", r.resolver, v, ts)
+	}
+	fmt.Fprintf(&b, "# HELP failover_probe_status Reason for the latest probe failure, omitted on success.\n# TYPE failover_probe_status gauge\n")
+	for _, r := range results {
+		if r.err != nil {
+			fmt.Fprintf(&b, "failover_probe_status{resolver=%q,reason=%q} 1 %d\n", r.resolver, r.reason, ts)
+		}
 	}
 	div := 0
 	for _, r := range results {
